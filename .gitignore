@@ -35,6 +35,9 @@ obj/
 results/
 output/
 releases/
+/deliverables/
+/data/profile-definitions/
+/data/delivery-validation.json
 /validation/
 /delivery_*.json
 /exact_*.json
@@ -55,6 +58,10 @@ releases/
 *.[sS][lL][dD][aA][sS][mM]
 *.npz
 *.npy
+
+# Publish the two original inputs and keep generated CAD local.
+!/data/input/mac-mini-silver.usdz
+!/data/input/mac-studio.usdz
 
 # Editor, operating-system and runtime clutter
 .vs/

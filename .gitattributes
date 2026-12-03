@@ -1,0 +1,3 @@
+# Normalize source text while preserving the original USDZ bytes.
+* text=auto eol=lf
+data/input/*.usdz binary
