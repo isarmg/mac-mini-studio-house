@@ -176,7 +176,7 @@ def build_one(root, model, family, variant):
     pending = filename.with_name(filename.stem+".pending.stp")
     cq.exporters.export(solid,str(pending),exportType="STEP")
     readback = cq.importers.importStep(str(pending)).val()
-    evidence = verify_step(readback,outer,inner,width,height,wall,volume,4 if family=="g4" else 3)
+    evidence = verify_step(readback,outer,inner,width,height,wall,volume,4)
     pending.replace(filename)
     print(f"{model_id}: STEP solid passed",flush=True)
     entry = {"id":model_id,"model":model,"family":family,"variant":variant,

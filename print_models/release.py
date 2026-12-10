@@ -12,6 +12,7 @@ DELIVERY = ROOT / "deliverables"
 DOCUMENTS = ROOT / "docs/profiles"
 DEFINITIONS = ROOT / "data/profile-definitions"
 REPORT = ROOT / "data/delivery-validation.json"
+VERSION = ROOT / "VERSION"
 
 
 def require(condition, message):
@@ -48,6 +49,33 @@ def bound_file(path, digest):
     return bool(digest) and path.is_file() and path.stat().st_size>0 and sha(path)==digest
 
 
+def release_profiles(directory):
+    profiles = {}
+    for model in DIMENSIONS:
+        for family in FAMILIES:
+            name = f"{model}-{family}.json"
+            data = json_read(directory/name)
+            require(data["model"] == model and data["family"] == family, "Profile identity differs")
+            require(set(data["profiles"]) == {"0mm", "2mm", "3mm"}, f"Wrong offsets in {name}")
+            if family == "bezier7":
+                for offset, profile in data["profiles"].items():
+                    split = profile.get("bezier_decomposition", {})
+                    require(
+                        profile.get("source_family") == "g4"
+                        and split.get("spans_per_half_corner") == 8
+                        and len(profile["segments"]) == 68
+                        and sum(segment["degree"] == 1 for segment in profile["segments"]) == 4
+                        and all(
+                            segment["degree"] == 7 and len(segment["poles_mm"]) == 8
+                            and segment["knots"] == [0.0]*8 + [1.0]*8
+                            for segment in profile["segments"] if segment["degree"] != 1
+                        ),
+                        f"Expected the corrected G4 Bézier decomposition in {name}, {offset}",
+                    )
+            profiles[name] = data
+    return profiles
+
+
 def publish(work):
     catalog = list(release_models())
     expected = {i[0] for i in catalog}
@@ -55,6 +83,8 @@ def publish(work):
     require(set(step)==expected,"STEP report must cover all 16 geometries")
     rhino = native_report(work/"rhino-report.json",expected)
     sw = native_report(work/"sw-report.json",expected)
+    profiles = release_profiles(work/"profile-definitions")
+    verify_documents()
     source_dir = work/"artifacts"
     records = {}
     for model_id,rel,nominal,wall in catalog:
@@ -62,6 +92,10 @@ def publish(work):
         require(original["relative"]==rel.as_posix() and original["nominal_dimensions_mm"]==nominal
                 and original["wall_mm"]==wall and original["step_readback"]["passed"] is True,
                 f"STEP scope or readback differs: {model_id}")
+        require(
+            all(check["verified_continuity"] == "G4" for check in original["step_readback"]["contours"].values()),
+            f"STEP G4 contour validation missing: {model_id}",
+        )
         step_sha = original["step_sha256"]
         digests = {".stp":step_sha}
         for engine,item,suffix in (("Rhino",rhino[model_id],".3dm"),("SolidWorks",sw[model_id],".sldprt")):
@@ -86,14 +120,11 @@ def publish(work):
             shutil.copy2((source_dir/rel).with_suffix(ext),staged)
             staged.replace(destination)
     definitions = {}
-    for model in DIMENSIONS:
-        for family in FAMILIES:
-            name = f"{model}-{family}.json"
-            data = json_read(work/"profile-definitions"/name)
-            require(data["model"]==model and data["family"]==family,"Profile identity differs")
-            json_write(DEFINITIONS/name,data)
-            definitions[name]=sha(DEFINITIONS/name)
-    json_write(REPORT,{"schema_version":1,"passed":True,"units":"mm","geometry_count":16,
+    for name, data in profiles.items():
+        json_write(DEFINITIONS/name,data)
+        definitions[name]=sha(DEFINITIONS/name)
+    json_write(REPORT,{"schema_version":1,"release":VERSION.read_text(encoding="utf-8").strip(),
+                      "passed":True,"units":"mm","geometry_count":16,
                       "cad_file_count":48,"mathematical_document_count":4,
                       "profile_definition_sha256":definitions,"models":records})
     verify()
@@ -103,6 +134,8 @@ def verify():
     report = json_read(REPORT)
     require(report["passed"] is True and report["cad_file_count"]==48 and report["geometry_count"]==16,
             "Delivery was not accepted")
+    require(report.get("release") == VERSION.read_text(encoding="utf-8").strip(),
+            "The published CAD files belong to a different release")
     expected_files = set()
     for model_id,rel,nominal,wall in release_models():
         row = report["models"][model_id]
@@ -118,6 +151,7 @@ def verify():
             "Release must contain the four accepted profile definitions")
     for name,digest in report["profile_definition_sha256"].items():
         require(bound_file(DEFINITIONS/name,digest),f"Profile definition altered: {name}")
+    release_profiles(DEFINITIONS)
     verify_documents()
     print("PASS: 16 geometries, 48 CAD files and four mathematical documents")
 

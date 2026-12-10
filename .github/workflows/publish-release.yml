@@ -1,0 +1,54 @@
+name: Verify and publish CAD release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: Numeric ID of the GitHub draft containing the validated release assets
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cad-release-${{ inputs.release_id }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Check out the selected release source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Verify ZIPs, CAD evidence and source commit, then publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ inputs.release_id }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_ID" =~ ^[0-9]+$ ]]
+          tag="v$(tr -d '\r\n' < VERSION)"
+          release_api="repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID"
+          gh api "$release_api" > "$RUNNER_TEMP/draft.json"
+          jq -e --arg tag "$tag" '.draft and .tag_name == $tag' "$RUNNER_TEMP/draft.json"
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" |
+            jq -e --arg sha "$GITHUB_SHA" '.object.type == "commit" and .object.sha == $sha'
+
+          python3 -m print_models.release_assets names > "$RUNNER_TEMP/asset-names.txt"
+          expected="$(wc -l < "$RUNNER_TEMP/asset-names.txt")"
+          jq -e --argjson count "$expected" '(.assets | length) == $count' "$RUNNER_TEMP/draft.json"
+          dir="$RUNNER_TEMP/verified-release-assets"
+          mkdir "$dir"
+          while IFS= read -r name; do
+            id="$(jq -er --arg name "$name" '.assets[] | select(.name == $name and .state == "uploaded") | .id' "$RUNNER_TEMP/draft.json")"
+            [[ "$id" =~ ^[0-9]+$ ]]
+            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$dir/$name"
+          done < "$RUNNER_TEMP/asset-names.txt"
+          python3 -m print_models.release_assets verify --directory "$dir"
+          gh api --method PATCH "$release_api" -F draft=false --jq .html_url

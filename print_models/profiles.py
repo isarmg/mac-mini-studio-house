@@ -2,19 +2,15 @@
 
 from dataclasses import dataclass
 from functools import lru_cache
-import hashlib
-import json
 
 import numpy as np
 from numpy.polynomial.legendre import leggauss
-from scipy.interpolate import BSpline, make_interp_spline
+from scipy.interpolate import BSpline
 
 from .g4 import transition_definition
 from .g4_math import curvature_jet
-from .config import ROOT
 
 
-FITTED = ROOT / "data/fitted_profiles.json"
 ROTATE = np.array([[0, 1], [-1, 0]])
 GAUSS_X, GAUSS_W = leggauss(24)
 
@@ -67,62 +63,63 @@ def four_corners(first):
     return tuple(output)
 
 
-def offset_jets(curve, t, wall):
-    """Normal offset position and first three normalized-parameter derivatives."""
-    point, v, a, b, j = (curve(t, nu=i) for i in range(5))
-    def dot(x, y):
-        return np.sum(x*y, axis=-1, keepdims=True)
-
-    w = dot(v, v)
-    w1, w2 = 2*dot(v, a), 2*(dot(a, a)+dot(v, b))
-    w3 = 2*(3*dot(a, b)+dot(v, j))
-    h = w**-.5
-    h1 = -.5*w**-1.5*w1
-    h2 = .75*w**-2.5*w1**2-.5*w**-1.5*w2
-    h3 = -1.875*w**-3.5*w1**3+2.25*w**-2.5*w1*w2-.5*w**-1.5*w3
-    terms = (v*h, a*h+v*h1, b*h+2*a*h1+v*h2, j*h+3*b*h1+3*a*h2+v*h3)
-    return tuple(p+wall*np.stack((q[..., 1], -q[..., 0]), axis=-1)
-                 for p, q in zip((point, v, a, b), terms))
+def bezier_spans(segment):
+    """Insert interior knots to degree multiplicity and extract each Bézier span."""
+    degree = segment.degree
+    knots, multiplicities = np.unique(segment.knots, return_counts=True)
+    curve = BSpline(segment.knots, segment.points, degree)
+    for knot, multiplicity in zip(knots[1:-1], multiplicities[1:-1]):
+        if multiplicity < degree:
+            curve = curve.insert_knot(knot, degree - multiplicity)
+    local_knots = np.repeat([0.0, 1.0], degree + 1)
+    return tuple(
+        Segment(degree, curve.c[i*degree:i*degree+degree+1].copy(), local_knots)
+        for i in range(len(knots) - 1)
+    )
 
 
 def bezier_boundary(model, wall):
-    source = FITTED.read_text(encoding="utf-8")
-    data = json.loads(source)["profiles"][model]
-    points = np.asarray(data["controls_mm"])
-    knots = np.asarray(data["knots"])
-    if (points.shape != (8, 2) or data["degree"] != 7 or not np.allclose(knots, [0]*8+[1]*8)
-            or data["weights"] != [1.0]*8 or not np.array_equal(points, points[::-1, ::-1])):
-        raise ValueError("The frozen seven-degree Bézier definition changed")
-    base = BSpline(knots, points, 7)
-    sample = np.linspace(0., 1., 16385)
-    derivatives = [base(sample, nu=j) for j in range(1, 5)]
-    k = curvature_jet(*derivatives)
-    if (np.linalg.norm(derivatives[0], axis=1).min() <= 0 or k[:, 0].min() < -1e-9
-            or (1-wall*k[:, 0]).min() <= 0):
-        raise ValueError("Nonregular or nonconvex Bézier offset")
-    digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
-    evidence = {"fitted_profile_sha256_normalized_lf": digest, "source_model": model, "offset_mm": wall,
-                "minimum_offset_regularity": float((1-wall*k[:, 0]).min())}
-    if not wall:
-        return base, dict(evidence, analytic_offset_max_error_mm=0.0,
-                          representation="exact degree-seven Bezier, unit weights")
-
-    boundary = offset_jets(base, np.array([0., 1.]), wall)
-    target = offset_jets(base, sample, wall)[0]
-    conditions = tuple([(j, boundary[j][i]) for j in range(1, 4)] for i in range(2))
-    for count in (33, 65, 129, 257):
-        t = np.linspace(0., 1., count)
-        spline = make_interp_spline(t, offset_jets(base, t, wall)[0], k=7, bc_type=conditions)
-        poles = (spline.c + spline.c[::-1, ::-1])/2
-        # Lock known horizontal and vertical control rows at the G3 line joins.
-        poles[:4, 1] = boundary[0][0, 1]
-        poles[-4:, 0] = boundary[0][-1, 0]
-        inner = BSpline(spline.t, poles, spline.k)
-        error = float(np.linalg.norm(inner(sample)-target, axis=1).max())
-        if error <= 1e-6:
-            return inner, dict(evidence, analytic_offset_max_error_mm=error, offset_samples=len(sample),
-                               representation="degree-seven B-spline of exact normal offset")
-    raise ValueError(f"Could not fit Bézier normal offset to 1e-6 mm: {error}")
+    source, source_evidence = boundary(model, "g4", wall)
+    pieces = []
+    position_error = 0.0
+    half_length_error = 0.0
+    jet_errors = np.zeros(3)
+    sample = np.linspace(0.0, 1.0, 257)
+    for segment in source:
+        if segment.degree == 1:
+            pieces.append(segment)
+            continue
+        spans = bezier_spans(segment)
+        pieces.extend(spans)
+        half_length_error = max(
+            half_length_error,
+            abs(sum(span.area_length()[1] for span in spans) - segment.area_length()[1]),
+        )
+        t = np.unique(segment.knots)
+        for low, high, span in zip(t[:-1], t[1:], spans, strict=True):
+            parent_parameter = low + sample*(high-low)
+            position_error = max(
+                position_error,
+                float(np.linalg.norm(segment.xy(parent_parameter) - span.xy(sample), axis=1).max()),
+            )
+            original = curvature_jet(*(segment.xy(parent_parameter, j) for j in range(1, 5)))
+            current = curvature_jet(*(span.xy(sample, j) for j in range(1, 5)))
+            jet_errors = np.maximum(jet_errors, np.max(np.abs(current-original), axis=0))
+    if max(position_error, half_length_error) > 1e-10 or jet_errors.max() > 1e-8:
+        raise ValueError(f"The Bézier spans differ from the G4 source for {model}, offset {wall}")
+    evidence = {
+        **{k: v for k, v in source_evidence.items() if k != "segments"},
+        "source_family": "g4",
+        "representation": "unit-weight degree-seven Bezier spans extracted from the G4 CAD spline",
+        "bezier_decomposition": {
+            "samples_per_span": len(sample),
+            "spans_per_half_corner": source_evidence["fit_to_analytic_offset"]["spans"],
+            "max_position_difference_mm": position_error,
+            "max_half_corner_length_difference_mm": half_length_error,
+            "max_curvature_arc_jet_differences": jet_errors.tolist(),
+        },
+    }
+    return tuple(pieces), evidence
 
 
 @lru_cache(maxsize=12)
@@ -132,8 +129,7 @@ def boundary(model, family, wall=0.0):
         half = Segment.from_spline(spline)
         full = four_corners((half, half.mirrored_reverse()))
     elif family == "bezier7":
-        spline, evidence = bezier_boundary(model, wall)
-        full = four_corners((Segment.from_spline(spline),))
+        full, evidence = bezier_boundary(model, wall)
     else:
         raise ValueError(f"Unknown profile family: {family}")
     sample = np.linspace(0., 1., 4097)
